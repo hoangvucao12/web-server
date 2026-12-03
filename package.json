@@ -6,7 +6,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "test": "node --import tsx --test tests/tcp.test.ts"
+    "test": "node --import tsx --test tests/tcp.test.ts tests/buffer.test.ts"
   },
   "devDependencies": {
     "@types/node": "^20.19.0",

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createConnection, createServer, type Socket } from "node:net";
 import { test, type TestContext } from "node:test";
+import { bufPush, cutMessage, type DynBuf } from "../src/core/buffer.ts";
 import { soInit, soRead, soWrite, type TCPConn } from "../src/core/tcp.ts";
 
 const loopback = "127.0.0.1";
@@ -238,3 +239,118 @@ test("rejects a backpressured write when the client resets", { timeout }, async 
   assert.equal(peer.socket.listenerCount("error"), baseline);
   assert.equal(peer.socket.listenerCount("drain"), 0);
 });
+
+test("echoes a line sent one byte at a time", { timeout }, async (t) => {
+  const client = await (await listenLines(t))();
+  for (const byte of Buffer.from("hello\n")) {
+    await soWrite(client, Buffer.from([byte]));
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+  }
+
+  const expected = Buffer.from("Echo: hello\n");
+  const chunks: Buffer[] = [];
+  let received = 0;
+  while (received < expected.length) {
+    const chunk = await soRead(client);
+    assert(chunk.length > 0);
+    chunks.push(chunk);
+    received += chunk.length;
+  }
+  assert.deepEqual(Buffer.concat(chunks), expected);
+  client.socket.end();
+  assert.deepEqual(await readToEOF(client), Buffer.alloc(0));
+});
+
+test("drains a pipelined write in order and closes after quit", { timeout }, async (t) => {
+  const client = await (await listenLines(t))();
+  await soWrite(client, Buffer.from("msg1\nmsg2\nquit\n"));
+  assert.deepEqual(await readToEOF(client), Buffer.from("Echo: msg1\nEcho: msg2\nBye.\n"));
+});
+
+test("preserves empty and binary lines and stops at quit", { timeout }, async (t) => {
+  const client = await (await listenLines(t))();
+  const binaryLine = Buffer.from([0xff, 0x00, 0x0a]);
+  await soWrite(client, Buffer.concat([Buffer.from("\n"), binaryLine, Buffer.from("quit\nignored\n")]));
+  assert.deepEqual(
+    await readToEOF(client),
+    Buffer.concat([Buffer.from("Echo: \nEcho: "), binaryLine, Buffer.from("Bye.\n")]),
+  );
+});
+
+test("discards an unfinished line at EOF", { timeout }, async (t) => {
+  const client = await (await listenLines(t))();
+  await soWrite(client, Buffer.from("ok\npartial"));
+  client.socket.end();
+  assert.deepEqual(await readToEOF(client), Buffer.from("Echo: ok\n"));
+});
+
+test("accepts a line of exactly 64 KiB including LF and processes the following line", { timeout }, async (t) => {
+  const client = await (await listenLines(t))();
+  const line = Buffer.alloc(64 * 1024, 0x78);
+  line[line.length - 1] = 0x0a;
+  await soWrite(client, Buffer.concat([line, Buffer.from("quit\n")]));
+  assert.deepEqual(
+    await readToEOF(client),
+    Buffer.concat([Buffer.from("Echo: "), line, Buffer.from("Bye.\n")]),
+  );
+});
+
+test("closes an unterminated line with no room for LF", { timeout }, async (t) => {
+  const client = await (await listenLines(t))();
+  await soWrite(client, Buffer.alloc(64 * 1024, 0x78));
+  assert.deepEqual(await readToEOF(client), Buffer.alloc(0));
+});
+
+async function listenLines(t: TestContext) {
+  const sessions: Promise<void>[] = [];
+  const connect = await listen(t, (socket) => {
+    const session = serveLines(soInit(socket));
+    void session.catch(() => {});
+    sessions.push(session);
+  });
+  t.after(async () => { await Promise.all(sessions); });
+  return connect;
+}
+
+async function readToEOF(conn: TCPConn): Promise<Buffer> {
+  const done = conn.socket.destroyed ? Promise.resolve() : closed(conn.socket);
+  const chunks: Buffer[] = [];
+  for (let chunk = await soRead(conn); chunk.length > 0; chunk = await soRead(conn)) {
+    chunks.push(chunk);
+  }
+  await done;
+  return Buffer.concat(chunks);
+}
+
+const maxLineLength = 64 * 1024;
+const echoPrefix = Buffer.from("Echo: ");
+const quit = Buffer.from("quit\n");
+const bye = Buffer.from("Bye.\n");
+
+async function serveLines(conn: TCPConn): Promise<void> {
+  const buf: DynBuf = { data: Buffer.alloc(0), offset: 0, length: 0 };
+  let scanned = 0;
+  try {
+    while (true) {
+      const message = cutMessage(buf, scanned);
+      if (message !== null) {
+        if (message.length > maxLineLength) return;
+        if (message.equals(quit)) {
+          await soWrite(conn, bye);
+          return;
+        }
+        await soWrite(conn, echoPrefix);
+        await soWrite(conn, message);
+        scanned = 0;
+        continue;
+      }
+      if (buf.length >= maxLineLength) return;
+      scanned = buf.length;
+      const chunk = await soRead(conn);
+      if (chunk.length === 0) return;
+      bufPush(buf, chunk);
+    }
+  } finally {
+    conn.socket.destroy();
+  }
+}
