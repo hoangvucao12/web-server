@@ -1,0 +1,240 @@
+import assert from "node:assert/strict";
+import { createConnection, createServer, type Socket } from "node:net";
+import { test, type TestContext } from "node:test";
+import { soInit, soRead, soWrite, type TCPConn } from "../src/core/tcp.ts";
+
+const loopback = "127.0.0.1";
+const timeout = 10_000;
+
+async function listen(t: TestContext, accept: (socket: Socket) => void) {
+  const sockets = new Map<Socket, Promise<void>>();
+  function track(socket: Socket) {
+    const closed = new Promise<void>((resolve) => socket.once("close", resolve));
+    sockets.set(socket, closed);
+    socket.once("close", () => sockets.delete(socket));
+  }
+
+  const server = createServer({ pauseOnConnect: true, noDelay: true }, (socket) => {
+    track(socket);
+    accept(socket);
+  });
+  t.after(async () => {
+    const stopped = new Promise<void>((resolve) => server.close(() => resolve()));
+    const closing = [...sockets].map(([socket, closed]) => {
+      socket.destroy();
+      return closed;
+    });
+    await Promise.all([stopped, ...closing]);
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, loopback, () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+  const address = server.address();
+  assert(address && typeof address !== "string");
+
+  return async () => {
+    const socket = createConnection({ port: address.port, host: loopback, noDelay: true });
+    const conn = soInit(socket);
+    track(socket);
+    await new Promise<void>((resolve, reject) => {
+      socket.once("error", reject);
+      socket.once("connect", () => {
+        socket.off("error", reject);
+        resolve();
+      });
+    });
+    return conn;
+  };
+}
+
+async function pair(t: TestContext) {
+  let accept!: (socket: Socket) => void;
+  const accepted = new Promise<Socket>((resolve) => { accept = resolve; });
+  const connect = await listen(t, accept);
+  const client = await connect();
+  return { client, peer: soInit(await accepted) };
+}
+
+function closed(socket: Socket) {
+  return new Promise<void>((resolve) => socket.once("close", resolve));
+}
+
+test("pauses between reads and rejects a concurrent reader", { timeout }, async (t) => {
+  const { client, peer } = await pair(t);
+  assert.equal(peer.socket.isPaused(), true);
+  const pending = soRead(peer);
+  await assert.rejects(soRead(peer), { code: "ERR_ASSERTION" });
+
+  await soWrite(client, Buffer.from("a"));
+  assert.deepEqual(await pending, Buffer.from("a"));
+  assert.equal(peer.socket.isPaused(), true);
+  await soWrite(client, Buffer.from("b"));
+  assert.deepEqual(await soRead(peer), Buffer.from("b"));
+});
+
+test("returns empty buffers after EOF arrived before the first read", { timeout }, async (t) => {
+  const { client, peer } = await pair(t);
+  const ended = new Promise<void>((resolve) => peer.socket.once("end", resolve));
+  const peerClosed = closed(peer.socket);
+  peer.socket.resume();
+  client.socket.end();
+  await ended;
+  assert.deepEqual(await soRead(peer), Buffer.alloc(0));
+  await peerClosed;
+  assert.deepEqual(await soRead(peer), Buffer.alloc(0));
+});
+
+test("remembers errors that arrived before the first read", { timeout }, async (t) => {
+  const { peer } = await pair(t);
+  const failure = new Error("synthetic socket error");
+  const peerClosed = closed(peer.socket);
+  peer.socket.destroy(failure);
+  await peerClosed;
+  await assert.rejects(soRead(peer), (error) => error === failure);
+  await assert.rejects(soWrite(peer, Buffer.from("x")), (error) => error === failure);
+});
+
+test("settles a pending read if the socket closes without EOF", { timeout }, async (t) => {
+  const { peer } = await pair(t);
+  const peerClosed = closed(peer.socket);
+  const rejected = assert.rejects(soRead(peer), /closed/i);
+  peer.socket.destroy();
+  await Promise.all([rejected, peerClosed]);
+  assert.equal(peer.reader, null);
+});
+
+test("rejects a pending read when the peer resets the connection", { timeout }, async (t) => {
+  const { client, peer } = await pair(t);
+  const peerClosed = closed(peer.socket);
+  const rejected = assert.rejects(soRead(peer), { code: "ECONNRESET" });
+  client.socket.resetAndDestroy();
+  await Promise.all([rejected, peerClosed]);
+  assert.equal(peer.reader, null);
+});
+
+test("echoes for five simultaneous clients while one is idle", { timeout }, async (t) => {
+  async function echo(socket: Socket) {
+    try {
+      const conn = soInit(socket);
+      for (let chunk = await soRead(conn); chunk.length > 0; chunk = await soRead(conn)) {
+        await soWrite(conn, chunk);
+      }
+      return null;
+    } catch (error) {
+      return error;
+    } finally {
+      socket.destroy();
+    }
+  }
+
+  const sessions: Promise<unknown>[] = [];
+  const connect = await listen(t, (socket) => sessions.push(echo(socket)));
+  const clients = await Promise.all(Array.from({ length: 5 }, () => connect()));
+  const [idle, ...active] = clients;
+  assert(idle);
+  async function exchange(conn: TCPConn, data: string) {
+    const expected = Buffer.from(data);
+    await soWrite(conn, expected);
+    const chunks: Buffer[] = [];
+    let size = 0;
+    while (size < expected.length) {
+      const chunk = await soRead(conn);
+      assert(chunk.length > 0);
+      size += chunk.length;
+      chunks.push(chunk);
+    }
+    assert.deepEqual(Buffer.concat(chunks), expected);
+  }
+  await Promise.all(active.map((conn, i) => exchange(conn, `client-${i}`)));
+  await exchange(idle, "idle client");
+  await Promise.all(clients.map(async (conn) => {
+    const done = closed(conn.socket);
+    conn.socket.end();
+    assert.deepEqual(await soRead(conn), Buffer.alloc(0));
+    await done;
+  }));
+  assert.deepEqual(await Promise.all(sessions), [null, null, null, null, null]);
+});
+
+async function waitForStall(socket: Socket, progress: () => number) {
+  const deadline = Date.now() + 4_000;
+  while (Date.now() < deadline) {
+    const before = progress();
+    await new Promise<void>((resolve) => setTimeout(resolve, 100));
+    if (before === progress() && socket.writableNeedDrain && socket.writableLength > 0) {
+      return;
+    }
+  }
+  assert.fail("write did not stall with the receiving socket paused");
+}
+
+test("bounds the write queue while the client is paused and resumes without loss", { timeout }, async (t) => {
+  const { client, peer } = await pair(t);
+  const size = 256 * 1024;
+  const count = 256;
+  const chunks = [Buffer.alloc(size, 0x61), Buffer.alloc(size, 0x7a)] as const;
+  const rss = process.memoryUsage.rss();
+  const baseline = peer.socket.listenerCount("error");
+  let sent = 0;
+  const send = async () => {
+    while (sent < count) {
+      await soWrite(peer, chunks[sent % 2 === 0 ? 0 : 1]);
+      sent++;
+    }
+    peer.socket.end();
+  };
+  const transferred = send();
+  void transferred.catch(() => {}); // Cleanup can terminate the write before the test joins it.
+
+  assert.equal(client.socket.isPaused(), true);
+  await waitForStall(peer.socket, () => sent);
+  assert(sent < count);
+  assert(peer.socket.writableLength <= size);
+  const rssGrowth = process.memoryUsage.rss() - rss;
+  t.diagnostic(`Paused after ${sent * size} bytes, queued ${peer.socket.writableLength} bytes, RSS delta ${rssGrowth} bytes`);
+  assert(rssGrowth < 32 * 1024 * 1024);
+
+  let received = 0;
+  for (let data = await soRead(client); data.length > 0; data = await soRead(client)) {
+    while (data.length > 0) {
+      const offset = received % size;
+      const compared = Math.min(data.length, size - offset);
+      const expected = chunks[Math.floor(received / size) % 2 === 0 ? 0 : 1];
+      assert(data.subarray(0, compared).equals(expected.subarray(offset, offset + compared)));
+      received += compared;
+      data = data.subarray(compared);
+    }
+  }
+  await transferred;
+  assert.equal(received, count * size);
+  assert.equal(peer.socket.listenerCount("error"), baseline);
+  assert.equal(peer.socket.listenerCount("drain"), 0);
+});
+
+test("rejects a backpressured write when the client resets", { timeout }, async (t) => {
+  const { client, peer } = await pair(t);
+  const peerClosed = closed(peer.socket);
+  const baseline = peer.socket.listenerCount("error");
+  const chunk = Buffer.alloc(256 * 1024);
+  let pending: Promise<void> | undefined;
+  let sent = 0;
+  async function send() {
+    for (; sent < 256; sent++) {
+      pending = soWrite(peer, chunk);
+      await pending;
+    }
+  }
+  const rejected = assert.rejects(send());
+  void rejected.catch(() => {});
+  await waitForStall(peer.socket, () => sent);
+  assert(pending);
+  const pendingRejected = assert.rejects(pending);
+  client.socket.resetAndDestroy();
+  await Promise.all([rejected, pendingRejected, peerClosed]);
+  assert.equal(peer.socket.listenerCount("error"), baseline);
+  assert.equal(peer.socket.listenerCount("drain"), 0);
+});
