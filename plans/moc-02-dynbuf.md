@@ -1,6 +1,6 @@
 # Mốc 2 — Bộ đệm động và phân tách thông điệp trên luồng byte
 
-**Chủ dự án đã duyệt. Mốc 2 đã được kiểm chứng.** Baseline trên nhánh `main` tại `64fae88`, working tree sạch.
+**Chủ dự án đã duyệt Mốc 2. Đã kiểm chứng.** Baseline trên nhánh `main` tại `64fae88`, working tree sạch.
 Phạm vi theo [AGENTS.md](../AGENTS.md), [SPEC.md §2.1](../SPEC.md) và [MILESTONES.md, Mốc 2](../MILESTONES.md). Giữ nguyên API TCP, cấu hình TypeScript strict và dependencies.
 
 ## 1. Bộ đệm và cắt dòng
@@ -20,7 +20,7 @@ Phạm vi theo [AGENTS.md](../AGENTS.md), [SPEC.md §2.1](../SPEC.md) và [MILES
 
 - [x] Bổ sung `serveLines(conn: TCPConn): Promise<void>` trong `tests/tcp.test.ts`, tái dùng server loopback Mốc 1. Cắt hết dòng có sẵn trước `await soRead`. Khi thiếu LF, nhớ số byte đã quét. Sau mỗi dòng, quét lại từ 0.
 - [x] Giữ nguyên byte thô, chờ từng `soWrite`. Trả `Echo: <msg>\n` hoặc `Bye.\n` khi gặp đúng `quit\n`, rồi dừng. Bỏ dòng dở khi EOF, thu nhận lỗi và hủy socket trong `finally`.
-- [x] Đề xuất giới hạn **64 KiB mỗi dòng, kể cả LF**, riêng cho server thử nghiệm. Đóng kết nối khi dòng vượt giới hạn hoặc không còn chỗ cho LF. Không áp giới hạn lên cả lô dòng hay bộ đệm dùng chung.
+- [x] Giới hạn **64 KiB mỗi dòng, kể cả LF**, riêng cho server thử nghiệm. Đóng kết nối khi dòng vượt giới hạn hoặc không còn chỗ cho LF. Không áp giới hạn lên cả lô dòng hay bộ đệm dùng chung.
 - [x] Gửi `hello\n` từng byte cách nhau vài ms. Gửi `msg1\nmsg2\nquit\n` một lần, giữ client mở và kiểm tra đúng `Echo: msg1\nEcho: msg2\nBye.\n` rồi EOF. Kiểm tra dòng rỗng, byte ngoài UTF-8, EOF giữa dòng, giới hạn và dữ liệu sau `quit`.
 
 ## 3. Nghiệm thu

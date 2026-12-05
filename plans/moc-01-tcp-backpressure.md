@@ -1,10 +1,10 @@
 # Mốc 1 — Lớp lõi TCP bất đồng bộ và cơ chế backpressure
 
-**Chờ chủ dự án duyệt trước khi viết code.** Mục tiêu là đọc và ghi tuần tự trên từng kết nối, để client đọc chậm không làm hàng đợi ghi tăng vô hạn hoặc chặn client khác.
+**Chủ dự án đã duyệt Mốc 1. Đã kiểm chứng.** Mục tiêu là đọc và ghi tuần tự trên từng kết nối, để client đọc chậm không làm hàng đợi ghi tăng vô hạn hoặc chặn client khác.
 
 Khi lập kế hoạch, dự án chỉ có [AGENTS.md](../AGENTS.md), [SPEC.md](../SPEC.md) và [MILESTONES.md](../MILESTONES.md), chưa có mã nguồn, test hay Git repository. Giữ nguyên ba tài liệu và chỉ triển khai Mốc 1.
 
-## File sẽ tạo
+## File trong phạm vi
 
 | File | Phạm vi |
 |---|---|
@@ -27,8 +27,8 @@ soWrite(conn: TCPConn, data: Buffer): Promise<void>
 
 ## Kiểm thử và nghiệm thu
 
-- [ ] Mở 5 client song song, đối chiếu từng byte echo và xác nhận client chậm không chặn các client còn lại.
-- [ ] Kiểm tra EOF và lỗi trước hoặc trong lúc đọc, hai lần đọc đồng thời, ngắt mạng khi đang ghi. Không để Promise treo, unhandled rejection hay socket còn mở.
-- [ ] Tạm dừng đọc ở client, ghi tuần tự các khối có kích thước cố định đến khi `soWrite` bị chặn. Kiểm tra `writableLength`, theo dõi RSS, sau đó cho client đọc tiếp và đối chiếu toàn bộ dữ liệu.
-- [ ] Từ thư mục gốc, chạy `npx tsc --noEmit` và toàn bộ `node --test`. Yêu cầu 0 lỗi kiểu, tất cả test đạt và không bỏ qua test.
-- [ ] Quét `src/` để loại trừ `node:http`, `node:https`, `node:http2`, lời gọi `*Sync()` và `Buffer.concat()` trong vòng đọc mạng.
+- [x] Mở 5 client song song, đối chiếu từng byte echo và xác nhận client chậm không chặn các client còn lại.
+- [x] Kiểm tra EOF và lỗi trước hoặc trong lúc đọc, hai lần đọc đồng thời, ngắt mạng khi đang ghi. Không để Promise treo, unhandled rejection hay socket còn mở.
+- [x] Tạm dừng đọc ở client, ghi tuần tự các khối có kích thước cố định đến khi `soWrite` bị chặn. Kiểm tra `writableLength`, theo dõi RSS, sau đó cho client đọc tiếp và đối chiếu toàn bộ dữ liệu.
+- [x] Từ thư mục gốc, chạy `npx tsc --noEmit` và toàn bộ `node --test`. Yêu cầu 0 lỗi kiểu, tất cả test đạt và không bỏ qua test.
+- [x] Quét `src/` để loại trừ `node:http`, `node:https`, `node:http2`, lời gọi `*Sync()` và `Buffer.concat()` trong vòng đọc mạng.
