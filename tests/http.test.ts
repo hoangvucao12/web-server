@@ -5,7 +5,8 @@ import { test, type TestContext } from "node:test";
 import { soInit, soRead, soWrite, type TCPConn } from "../src/core/tcp.ts";
 import { createHTTPServer } from "../src/http/server.ts";
 import { encodeHTTPResp } from "../src/http/writer.ts";
-import { readerFromMemory } from "../src/http/body.ts";
+import { readerFromChunked, readerFromConnLength, readerFromGenerator, readerFromMemory } from "../src/http/body.ts";
+import { route } from "../src/router.ts";
 import { bufPush, bufView, type DynBuf } from "../src/core/buffer.ts";
 import { fieldDelete, fieldGet, fieldGetAll } from "../src/http/headers.ts";
 import { cutHeaderBlock, parseHTTPReq } from "../src/http/parser.ts";
@@ -126,7 +127,9 @@ test("rejects invalid framing and headers before routing and closes", { timeout 
     [sizedHeader(8193), 413],
     [post + "Content-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n", 400],
     [post + "Content-Length: 1\r\nContent-Length: 2\r\n\r\n", 400],
-    [post + "Transfer-Encoding: chunked\r\n\r\n", 501],
+    [post + "Transfer-Encoding: chunked, chunked\r\n\r\n", 400],
+    [get + "Transfer-Encoding: chunked\r\n\r\n", 400],
+    ["POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n", 400],
     [post + "Transfer-Encoding: chunked, gzip\r\n\r\n", 400],
     [get + "Content-Length: 1\r\n\r\n", 400],
     ["HEAD / HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n", 400],
@@ -142,6 +145,131 @@ test("rejects invalid framing and headers before routing and closes", { timeout 
     assert(response.startsWith("HTTP/1.1 " + status + " "), response);
     assert.match(response, /\r\nConnection: close\r\n/i);
     assert.equal(response.split("HTTP/1.1").length, 2);
+  }
+});
+
+const chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n";
+
+test("chunk boundaries reject malformed sizes, CRLF, trailers and premature EOF", async t => {
+  const conn = (await listen(t))();
+  conn.ended = true;
+  async function decode(wire: string) {
+    const buf = emptyBuffer();
+    bufPush(buf, Buffer.from(wire, "latin1"));
+    const reader = readerFromChunked(conn, buf);
+    while ((await reader.read()).length) {}
+    return bufView(buf).toString();
+  }
+  for (const size of ["", "+1", "0x1", "1g", "20000000000000", "0;ext\n", "0".repeat(8191)]) {
+    await assert.rejects(decode(size + "\r\n\r\n"), { code: 400 });
+  }
+  for (const invalid of ["1\r\nx!!", "0\r\nBad\r\n", "0\r\nContent-Length: 1\r\n\r\n"]) {
+    await assert.rejects(decode(invalid), { code: 400 });
+  }
+  for (const partial of ["F", "2\r\nx", "1\r\nx\r", "1\r\nx\r\n", "0\r\nX: a\r\n"]) {
+    await assert.rejects(decode(partial), { code: 400, message: "Unexpected EOF" });
+  }
+  const max = "0".repeat(8190) + "\r\n" + "X:a\r\n".repeat(1638);
+  assert.equal(await decode("0\r\n\r\n" + get), get);
+  assert.equal(await decode(max + "\r\nGET"), "GET");
+  await assert.rejects(decode(max + "X:b\r\n\r\n"), { code: 413 });
+});
+
+test("bad first chunk gives 400; late errors truncate the response and stop pipelining", { timeout }, async t => {
+  const connect = await listen(t);
+  for (const prefix of ["", "1\r\nx\r\n"]) {
+    const conn = connect();
+    conn.socket.write(post + "Transfer-Encoding: chunked\r\n\r\n" + prefix + "xyz\r\n" + get + "\r\n");
+    const wire = await receive(conn);
+    if (prefix) assert.equal(wire, chunked + "\r\n" + prefix);
+    else assert.equal(wire, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+  }
+});
+
+test("generator skips empty yields and closes once", async () => {
+  let closed = 0;
+  const reader = readerFromGenerator((async function* () {
+    try {
+      yield Buffer.alloc(0);
+      yield Buffer.from("a");
+      assert.fail("read after close");
+    } finally {
+      closed++;
+    }
+  })());
+  assert.equal(reader.length, -1);
+  assert.equal((await reader.read()).toString(), "a");
+  await Promise.all([reader.close!(), reader.close!()]);
+  assert.equal(closed, 1);
+  assert.equal((await reader.read()).length, 0);
+});
+
+const streamRequest = "GET /stream HTTP/1.1\r\nHost: local\r\n\r\n";
+
+test("/stream delivers five timed lines even after a client half-close", { timeout }, async t => {
+  const conn = (await listen(t))();
+  conn.socket.end(streamRequest);
+  let wire = "";
+  const times: number[] = [];
+  for (;;) {
+    const bytes = await soRead(conn);
+    if (!bytes.length) break;
+    wire += bytes.toString();
+    while (wire.includes("line " + (times.length + 1) + "\n")) times.push(performance.now());
+  }
+  const lines = Array.from({ length: 5 }, (_, i) => "7\r\nline " + (i + 1) + "\n\r\n");
+  assert.equal(wire, chunked + "\r\n" + lines.join("") + "0\r\n\r\n");
+  assert.equal(times.length, 5);
+  for (let i = 1; i < times.length; i++) assert(times[i]! - times[i - 1]! >= 500);
+});
+
+test("/stream reset interrupts the pending read and runs generator finally", { timeout }, async t => {
+  let finished!: (removed: number) => void;
+  const cleanup = new Promise<number>(resolve => { finished = resolve; });
+  const connect = await listen(t, (req, body, signal) => {
+    assert(signal);
+    const remove = t.mock.method(signal, "removeEventListener");
+    const res = route(req, body, signal);
+    const close = res.body.close!;
+    res.body.close = async () => {
+      await close();
+      finished(remove.mock.callCount());
+    };
+    return res;
+  });
+  const conn = connect();
+  conn.socket.write(streamRequest);
+  let wire = "";
+  while (!wire.endsWith("line 1\n\r\n")) {
+    const bytes = await soRead(conn);
+    assert(bytes.length);
+    wire += bytes.toString();
+  }
+  const start = performance.now();
+  conn.socket.resetAndDestroy();
+  assert.equal(await cleanup, 1);
+  const elapsed = performance.now() - start;
+  t.diagnostic("generator cleanup after reset: " + elapsed.toFixed(1) + " ms");
+  assert(elapsed < 500);
+});
+
+test("unknown length HEAD has no body and HTTP/1.0 streams until close", { timeout }, async t => {
+  const conn = (await listen(t, () => ({
+    code: 200, headers: [Buffer.from("Content-Length: 99")],
+    body: readerFromGenerator((async function* () { yield Buffer.from("x"); })()),
+  })))();
+  conn.socket.write("HEAD / HTTP/1.1\r\nHost: local\r\n\r\nGET / HTTP/1.0\r\n\r\n");
+  assert.equal(await receive(conn), chunked + "\r\nHTTP/1.1 200 OK\r\nConnection: close\r\n\r\nx");
+});
+
+test("chunked echo and drain preserve pipelined GET after trailers", { timeout }, async t => {
+  const connect = await listen(t);
+  for (const path of ["/echo", "/"]) {
+    const conn = connect();
+    conn.socket.write("POST " + path + " HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: Chunked\r\n\r\n" +
+      "A;ext=yes\r\n0123456789\r\n1\r\n!\r\n0\r\nX-Sum: 11\r\n\r\n" + get + "Connection: close\r\n\r\n");
+    const first = path === "/echo" ? chunked + "\r\na\r\n0123456789\r\n1\r\n!\r\n0\r\n\r\n" : ok(13) + hello;
+    assert.equal(await receive(conn), first + ok(13, true) + hello);
   }
 });
 
@@ -214,8 +342,13 @@ test("client reset closes the response reader once and stops production", { time
   assert(reads < 1600);
 });
 
-test("streams 100 MiB through /echo with matching SHA-256 and bounded RSS", { timeout: 30_000 }, async t => {
-  const conn = (await listen(t))();
+async function largeEcho(t: TestContext, useChunks: boolean) {
+  let routed!: () => void;
+  const started = new Promise<void>(resolve => { routed = resolve; });
+  const conn = (await listen(t, (req, body) => {
+    routed();
+    return route(req, body);
+  }))();
   const size = 100 * 1024 * 1024;
   const block = Buffer.alloc(65536, 0xa5);
   const input = createHash("sha256");
@@ -225,32 +358,47 @@ test("streams 100 MiB through /echo with matching SHA-256 and bounded RSS", { ti
   let sent = 0;
 
   async function upload() {
-    await soWrite(conn, Buffer.from(post + "Connection: close\r\nContent-Length: " + size + "\r\n\r\n"));
+    const head = post + "Connection: close\r\n";
+    if (useChunks) {
+      const hex = size.toString(16);
+      await soWrite(conn, Buffer.from(head + "Transfer-Encoding: chunked\r\n\r\n" + hex.slice(0, 3)));
+      await started;
+      await soWrite(conn, Buffer.from(hex.slice(3) + "\r\n"));
+    } else {
+      await soWrite(conn, Buffer.from(head + "Content-Length: " + size + "\r\n\r\n"));
+    }
     while (sent < size) {
       block.writeUInt32BE(sent);
       input.update(block);
       await soWrite(conn, block);
       sent += block.length;
     }
+    if (useChunks) await soWrite(conn, Buffer.from("\r\n0\r\n\r\n"));
   }
 
   async function download() {
     await new Promise(resolve => setTimeout(resolve, 100));
     assert(sent < size, "paused client must backpressure upload");
-    const header = Buffer.from(ok(size, true));
-    let offset = 0;
+    const buf = emptyBuffer();
+    let header;
+    while (!(header = cutHeaderBlock(buf))) {
+      const bytes = await soRead(conn);
+      assert(bytes.length);
+      bufPush(buf, bytes);
+    }
+    assert.equal(header.toString("latin1"), useChunks ? chunked + "Connection: close\r\n\r\n" : ok(size, true));
+    const reader = useChunks ? readerFromChunked(conn, buf) : readerFromConnLength(conn, buf, size);
     let received = 0;
     for (;;) {
-      const data = await soRead(conn);
+      const data = await reader.read();
       if (!data.length) break;
-      const n = Math.min(header.length - offset, data.length);
-      if (n) assert.deepEqual(data.subarray(0, n), header.subarray(offset, offset + n));
-      offset += n;
-      output.update(data.subarray(n));
-      received += data.length - n;
+      output.update(data);
+      received += data.length;
       peak = Math.max(peak, process.memoryUsage.rss());
     }
     assert.equal(received, size);
+    assert.equal(buf.length, 0);
+    assert.equal((await soRead(conn)).length, 0);
   }
 
   await Promise.all([upload(), download()]);
@@ -258,4 +406,9 @@ test("streams 100 MiB through /echo with matching SHA-256 and bounded RSS", { ti
   assert.equal(digest, input.digest("hex"));
   t.diagnostic("SHA-256 " + digest + ", RSS start/peak/delta bytes " + [start, peak, peak - start].join("/"));
   assert(peak - start < 64 * 1024 * 1024);
-});
+}
+
+test("streams 100 MiB through /echo with matching SHA-256 and bounded RSS", { timeout: 30_000 },
+  t => largeEcho(t, false));
+test("streams a single 100 MiB chunk with a split size line and bounded RSS", { timeout: 30_000 },
+  t => largeEcho(t, true));

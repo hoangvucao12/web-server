@@ -1,7 +1,8 @@
 import { bufPop, bufPush, bufView, type DynBuf } from "../core/buffer.ts";
 import { HTTPError } from "../core/errors.ts";
 import { soRead, type TCPConn } from "../core/tcp.ts";
-import { fieldGetAll, token } from "./headers.ts";
+import { fieldGetAll, token, validateHeader } from "./headers.ts";
+import { kMaxHeaderLen } from "./parser.ts";
 import type { BodyReader, HTTPReq } from "./types.ts";
 
 const empty = Buffer.alloc(0);
@@ -41,6 +42,71 @@ export function readerFromConnLength(conn: TCPConn, buf: DynBuf, length: number)
   };
 }
 
+export function readerFromGenerator(gen: AsyncGenerator<Buffer>): BodyReader {
+  let closing: Promise<void> | undefined;
+  return {
+    length: -1,
+    async read() {
+      while (!closing) {
+        const next = await gen.next();
+        if (next.done) break;
+        if (next.value.length) return next.value;
+      }
+      return empty;
+    },
+    close: () => closing ??= gen.return(undefined).then(() => {}),
+  };
+}
+
+export function readerFromChunked(conn: TCPConn, buf: DynBuf): BodyReader {
+  async function line(limit: number, status = 400): Promise<Buffer> {
+    let scan = 0;
+    for (;;) {
+      const view = bufView(buf).subarray(0, limit);
+      const end = view.indexOf("\r\n", scan);
+      if (end >= 0) {
+        const value = Buffer.from(view.subarray(0, end));
+        bufPop(buf, end + 2);
+        return value;
+      }
+      if (view.length === limit) throw new HTTPError(status, "Invalid chunk framing");
+      scan = Math.max(0, view.length - 1);
+      const data = await soRead(conn);
+      if (!data.length) throw new HTTPError(400, "Unexpected EOF");
+      bufPush(buf, data);
+    }
+  }
+
+  async function* chunks() {
+    for (;;) {
+      const text = (await line(kMaxHeaderLen)).toString("latin1");
+      const hex = /^([0-9a-fA-F]+)(?:[ \t]*;[\t\x20-\x7e\x80-\xff]*)?$/.exec(text)?.[1];
+      const size = hex ? Number.parseInt(hex, 16) : NaN;
+      if (!Number.isSafeInteger(size)) throw new HTTPError(400, "Invalid chunk size");
+      if (!size) break;
+      const payload = readerFromConnLength(conn, buf, size);
+      for (;;) {
+        const data = await payload.read();
+        if (!data.length) break;
+        yield data;
+      }
+      await line(2);
+    }
+    let remaining = kMaxHeaderLen;
+    for (;;) {
+      const trailer = await line(remaining, 413);
+      if (!trailer.length) return;
+      validateHeader(trailer);
+      if (/^(content-length|transfer-encoding|host):/i.test(trailer.toString("latin1"))) {
+        throw new HTTPError(400, "Invalid trailer");
+      }
+      remaining -= trailer.length + 2;
+    }
+  }
+  // Keep the request readable for drain even if its response wrapper closes early.
+  return { length: -1, read: readerFromGenerator(chunks()).read };
+}
+
 export function readerFromReq(conn: TCPConn, buf: DynBuf, req: HTTPReq): BodyReader {
   const lengths = fieldGetAll(req.headers, "content-length");
   const encodings = fieldGetAll(req.headers, "transfer-encoding");
@@ -57,7 +123,7 @@ export function readerFromReq(conn: TCPConn, buf: DynBuf, req: HTTPReq): BodyRea
     if (codings.pop() !== "chunked" || codings.some(c => !token.test(c) || c === "chunked")) {
       throw new HTTPError(400, "Invalid Transfer-Encoding");
     }
-    throw new HTTPError(501, "Chunked requests are not supported");
+    return readerFromChunked(conn, buf);
   }
 
   let length: number | undefined;

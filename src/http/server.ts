@@ -31,17 +31,21 @@ function wantsClose(headers: Buffer[]): boolean {
 export async function serveClient(conn: TCPConn, handler = route): Promise<void> {
   const buf: DynBuf = { data: Buffer.alloc(0), offset: 0, length: 0 };
   let written = conn.socket.bytesWritten;
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  conn.socket.once("close", abort);
+  conn.socket.once("error", abort);
   try {
     for (;;) {
       const req = await readRequest(conn, buf);
       if (!req) return;
       const body = readerFromReq(conn, buf, req);
-      const res = handler(req, body);
+      const res = handler(req, body, controller.signal);
       try {
         const closing = wantsClose(res.headers);
         const close = closing || req.version === "1.0" || wantsClose(req.headers);
         if (close && !closing) res.headers.push(Buffer.from("Connection: close"));
-        await writeHTTPResp(conn, res, req.method);
+        await writeHTTPResp(conn, res, req.method, req.version);
         if (close) return;
       } finally {
         await res.body.close?.();
@@ -58,6 +62,8 @@ export async function serveClient(conn: TCPConn, handler = route): Promise<void>
       }, "");
     }
   } finally {
+    conn.socket.off("close", abort);
+    conn.socket.off("error", abort);
     conn.socket.destroy();
   }
 }
