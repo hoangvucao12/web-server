@@ -40,7 +40,7 @@ export async function serveClient(conn: TCPConn, handler = route): Promise<void>
       const req = await readRequest(conn, buf);
       if (!req) return;
       const body = readerFromReq(conn, buf, req);
-      const res = handler(req, body, controller.signal);
+      const res = await handler(req, body, controller.signal);
       try {
         const closing = wantsClose(res.headers);
         const close = closing || req.version === "1.0" || wantsClose(req.headers);

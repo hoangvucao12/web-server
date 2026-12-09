@@ -1,3 +1,4 @@
+import { serveStatic } from "./features/static.ts";
 import { readerFromGenerator, readerFromMemory } from "./http/body.ts";
 import type { BodyReader, HTTPReq, HTTPRes } from "./http/types.ts";
 
@@ -25,8 +26,9 @@ async function* stream(signal?: AbortSignal) {
   }
 }
 
-export function route(req: HTTPReq, body: BodyReader, signal?: AbortSignal): HTTPRes {
+export function route(req: HTTPReq, body: BodyReader, signal?: AbortSignal): HTTPRes | Promise<HTTPRes> {
   const path = req.uri.toString("latin1").split("?", 1)[0];
+  if (path?.startsWith("/static/")) return serveStatic(req, "public");
   if (path === "/stream") return { code: 200, headers: [], body: readerFromGenerator(stream(signal)) };
   return { code: 200, headers: [], body: path === "/echo" ? body : readerFromMemory(hello) };
 }

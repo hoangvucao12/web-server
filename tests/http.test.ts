@@ -226,10 +226,10 @@ test("/stream delivers five timed lines even after a client half-close", { timeo
 test("/stream reset interrupts the pending read and runs generator finally", { timeout }, async t => {
   let finished!: (removed: number) => void;
   const cleanup = new Promise<number>(resolve => { finished = resolve; });
-  const connect = await listen(t, (req, body, signal) => {
+  const connect = await listen(t, async (req, body, signal) => {
     assert(signal);
     const remove = t.mock.method(signal, "removeEventListener");
-    const res = route(req, body, signal);
+    const res = await route(req, body, signal);
     const close = res.body.close!;
     res.body.close = async () => {
       await close();
