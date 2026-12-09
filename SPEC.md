@@ -223,3 +223,27 @@ export type ProxyRouteConfig = {
 * Mã phản hồi lỗi chuẩn của Proxy:
   * Không có upstream nào khỏe mạnh hoặc lỗi kết nối sau khi hết lượt retry → trả `502 Bad Gateway` hoặc `503 Service Unavailable`.
   * Upstream phản hồi quá thời gian `responseHeaderTimeoutMs` → trả `504 Gateway Timeout`.
+
+### 3.6. Vận hành origin HTTP/1.1 từ Mốc 6.1
+
+**Cấu hình.** Server nhận tùy chọn tại thời điểm khởi tạo. Các giá trị sau là mặc định đề xuất để triển khai và kiểm thử. Các giới hạn là số nguyên an toàn dương, timeout nằm trong miền timer Node (1 đến 2.147.483.647 ms). Cấu hình sai phải báo lỗi trước khi listen.
+
+| Trường | Mặc định | Ý nghĩa |
+|---|---:|---|
+| `firstByteTimeoutMs` | 5.000 | Từ accept tới byte đầu của request đầu tiên |
+| `headerTimeoutMs` | 10.000 | Deadline tuyệt đối từ byte đầu của header đến đủ delimiter |
+| `bodyIdleTimeoutMs` | 30.000 | Một lần chờ thêm byte từ mạng để đọc hoặc xả request body |
+| `keepAliveTimeoutMs` | 5.000 | Sau khi hoàn tất lượt trước và không có byte request kế tiếp trong buffer |
+| `writeStallTimeoutMs` | 15.000 | Chờ tiến triển khi đang thực hiện ghi socket |
+| `shutdownGraceMs` | 10.000 | Một deadline chung cho các kết nối khi shutdown |
+| `maxConnections` | 1.024 | Số socket origin được nhận phục vụ đồng thời |
+| `maxBodyBytes` | 134.217.728 | Payload request sau khi bỏ chunk framing, giữ được hồi quy 100 MiB |
+| `maxRequestsPerConnection` | 1.000 | Response cho request thứ N đóng kết nối |
+
+**Admission và framing.** Khi đủ slot, gửi best-effort `503` với body rỗng và `Connection: close` trong tối đa 250 ms. Cho tối đa 16 socket cùng ghi từ chối, hủy ngay phần vượt dự phòng. Kiểm tra framing theo §3.1–3.2 trước giới hạn kích thước. Với Content-Length hợp lệ vượt trần, trả 413 trước khi gọi handler. Với chunked, so size của mỗi chunk với ngân sách payload còn lại trước khi phát dữ liệu chunk đó. Cùng một reader và ngân sách áp dụng cho handler, echo và drain. Request thứ N vẫn được phục vụ, mọi byte của request N+1 trong buffer được bỏ khi đóng.
+
+**Deadline.** EOF sạch lúc chờ request kết thúc kết nối. Header/body dở gặp EOF theo đường lỗi framing. Khi hết hạn chờ byte đầu hoặc keep-alive thì đóng im lặng. Header dở hoặc lần kéo body từ mạng hết hạn có thể trả 408 rồi đóng nếu chưa bắt đầu response. Sau lần bắt đầu ghi header của response hiện tại, mọi lỗi muộn (kể cả 413 lúc drain) kết thúc kết nối, tuyệt đối tránh ghi thêm status line. Timeout ghi luôn hủy socket. Timer đọc body chỉ tồn tại trong lúc thực sự chờ mạng, kể cả khi đọc dòng size/trailer. Dữ liệu có sẵn trong DynBuf được xử lý trước khi chờ. Header pipelined đã nhận đủ đúng hạn được xử lý khi đến lượt. Với prefix còn dở, giữ thời điểm quan sát byte đầu của prefix qua lần chuyển request. Mỗi thao tác dọn timer và listener khi hoàn tất, EOF, lỗi hoặc hủy.
+
+**Shutdown.** SIGINT/SIGTERM chuyển server sang draining một lần, chặn admission và đóng listener. Đóng ngay kết nối chờ byte đầu, chờ keep-alive hoặc header chưa hoàn tất. Request đã nhận đủ header và bắt đầu xử lý được chạy tới hết response, đóng reader trong finally. Chỉ drain body để tái sử dụng socket khi còn được phép tái sử dụng. Kiểm tra draining trước khi dispatch kể cả request đã nằm trong DynBuf, và ngay trước khi commit header để đặt Connection: close. Nếu header đã ghi thì đóng sau response. Đến deadline, abort signal của kết nối và hủy socket, đánh thức I/O đang chờ. Hoàn tất shutdown khi listener, socket, tác vụ serveClient và phần cleanup do server sở hữu đã kết thúc. Nhiều lời gọi dùng cùng một lần dừng. Lỗi request được xử lý ở biên kết nối. Ngoại lệ toàn cục chưa xử lý phải ghi nguyên nhân và kết thúc tiến trình với mã khác 0.
+
+**Thống kê.** Snapshot chỉ đọc theo tiến trình, với gauge kết nối đã admission còn mở và request đang xử lý, cùng counter lượt hoàn tất, lỗi, timeout theo giai đoạn và từ chối quá tải. Quy ước tăng giảm và bằng chứng cho các cuộc đua giữa timeout, reset và shutdown nằm trong [kế hoạch](plans/moc-06-1-origin-lifecycle.md).

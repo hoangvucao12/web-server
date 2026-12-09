@@ -1,6 +1,6 @@
-# MILESTONES.md — Lộ trình 8 Mốc Bàn giao & Tiêu chí Nghiệm thu
+# MILESTONES.md — Lộ trình bàn giao và tiêu chí nghiệm thu
 
-Dự án được chia thành **8 Mốc độc lập** theo thứ tự xây chồng từ tầng TCP lên tới L7 Reverse Proxy & Load Balancer. Không chuyển sang mốc kế tiếp khi mốc hiện tại chưa đạt 100% *Definition of Done*.
+Dự án có 8 mốc chính và Mốc 6.1 cho origin server. Thứ tự bàn giao ở cuối lộ trình là 6 → 6.1 → 7 → 8. Mỗi mốc cần đạt *Definition of Done* trước khi chuyển tiếp.
 
 | Mốc | Tên Mốc Thực hiện | Trọng tâm Kỹ thuật |
 |---|---|---|
@@ -10,6 +10,7 @@ Dự án được chia thành **8 Mốc độc lập** theo thứ tự xây ch�
 | **Mốc 4** | Nội dung Động & Chunked Transfer Encoding | Chunked 2 chiều (hex), `AsyncGenerator`, `/stream` |
 | **Mốc 5** | Phục vụ File Tĩnh & Quản lý Tài nguyên An toàn | `fs/promises`, chống *Path Traversal*, Zero FD Leak |
 | **Mốc 6** | Nén HTTP (`gzip`) & Tích hợp Node.js Stream API | Cầu nối `BodyReader` $\leftrightarrow$ `Readable`/`zlib`, `Vary` |
+| **Mốc 6.1** | Vòng đời kết nối và baseline HTTP/1.1 | Shutdown, deadline, admission, giới hạn body, thống kê và tải một tiến trình |
 | **Mốc 7** | HTTP/1.1 Upstream Client & L7 Reverse Proxy | HTTP Response Parser, Streaming Proxy, Hop-by-Hop Headers |
 | **Mốc 8** | Load Balancer, Health Check, Failover & Upstream Pool | RR/WRR/LeastConn, Active/Passive Check, Keep-Alive Pool, Graceful Shutdown |
 
@@ -136,6 +137,20 @@ Dự án được chia thành **8 Mốc độc lập** theo thứ tự xây ch�
 
 ---
 
+## Mốc 6.1 — Vận hành origin server và đo baseline
+
+Hợp đồng hành vi tại mục 3.6 của [SPEC](SPEC.md). Chi tiết công việc và quy trình đo tại [kế hoạch Mốc 6.1](plans/moc-06-1-origin-lifecycle.md).
+
+| Tiêu chí nghiệm thu | Bằng chứng cần bàn giao |
+|---|---|
+| Shutdown có deadline, chặn request pipeline tiếp theo, hủy và đóng tài nguyên khi hết hạn | Test socket thật, gzip/file/generator, gọi shutdown đồng thời và test tiến trình |
+| Deadline theo năm giai đoạn, phân biệt dữ liệu đệm, thời gian chờ mạng và backpressure | Test deadline header cố định, body/drain bị treo, client ngừng đọc và client hoạt động bình thường |
+| Giới hạn admission, body và số request/kết nối | Test quá tải, khôi phục slot, biên Content-Length/chunked, lỗi trước/sau commit và hồi quy echo 100 MiB |
+| Bộ đếm nhất quán, cô lập lỗi request, lỗi fatal kết thúc tiến trình | Snapshot trước/sau từng tình huống và exit code của tiến trình con |
+| Baseline một tiến trình và tương thích runtime | Báo cáo ba workload, dữ liệu thô, cấu hình có thể chạy lại, giới hạn thực đo và suite trên Node 24 cùng Node 20 |
+
+---
+
 ## Mốc 7: HTTP/1.1 Upstream Client & L7 Reverse Proxy (Streaming Forwarding)
 
 * **Mục tiêu:** Mở rộng từ Origin Server thành **L7 Reverse Proxy** bằng cách tự viết HTTP/1.1 Client trên TCP thuần (`node:net`), hỗ trợ chuyển tiếp streaming cả chiều lên lẫn chiều xuống mà vẫn giữ bộ nhớ $O(1)$.
@@ -178,7 +193,7 @@ Dự án được chia thành **8 Mốc độc lập** theo thứ tự xây ch�
     * Tích hợp chọn node từ Load Balancer, mượn kết nối từ Pool, và tự động retry sang node khác (tối đa `maxRetries`) tuân thủ tuyệt đối luật **Idempotence** trong `SPEC.md` mục 3.5.
     * Nếu toàn bộ upstream đều `unhealthy` → trả `503 Service Unavailable`.
   * **Graceful Shutdown (`src/http/server.ts` & `src/main.ts`):**
-    * Bắt tín hiệu `SIGINT` / `SIGTERM`: ngừng nhận kết nối mới (`server.close()`), dừng các timer Health Check, đóng toàn bộ socket rảnh trong Upstream Pool, và chờ các request đang chạy hoàn tất (trong một ngưỡng timeout) trước khi thoát tiến trình sạch sẽ.
+  * Mở rộng cơ chế shutdown đã nghiệm thu ở Mốc 6.1. Khi bắt đầu drain, dừng timer Health Check và đóng socket rảnh trong Upstream Pool. Cho request đang chạy dùng phần thời hạn còn lại, đóng cả upstream đang dùng khi hết hạn và kiểm tra tiến trình thoát sạch.
 * **Biên lỗi cần xử lý:**
   * **Stale Keep-Alive Socket Race:** Lấy ra một socket từ pool nhưng backend vừa kịp đóng nó đúng lúc ta bắt đầu ghi → tự động loại bỏ socket chết đó và mở kết nối mới (không báo lỗi giả `502` cho client).
   * **Non-Idempotent Retry Protection:** Tuyệt đối không tự động gửi lại request `POST` nếu đã đẩy byte sang backend trước khi backend bị timeout giữa chừng.

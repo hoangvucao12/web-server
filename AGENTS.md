@@ -5,7 +5,7 @@
 Dự án này xây dựng một **HTTP/1.1 Web Server tích hợp L7 Reverse Proxy & Load Balancer** từ con số 0 bằng **Node.js thuần và TypeScript**, bắt đầu trực tiếp từ tầng TCP socket (`node:net`).
 
 Hệ thống hoàn chỉnh sẽ đáp ứng đầy đủ các năng lực thực chiến của một máy chủ web hiện đại (tương tự một phiên bản thu gọn của NGINX):
-* **Core TCP & HTTP/1.1 Server:** Hỗ trợ đồng thời nhiều kết nối, *Keep-Alive*, *Pipelining*, kiểm soát *Backpressure* và xử lý payload lớn vô hạn với bộ nhớ hằng số $O(1)$.
+* **Core TCP & HTTP/1.1 Server:** Hỗ trợ đồng thời nhiều kết nối, *Keep-Alive*, *Pipelining*, kiểm soát *Backpressure* và streaming với bộ nhớ phụ trợ $O(1)$ theo kích thước payload. Mốc 6.1 áp dụng giới hạn cấu hình được cho request body.
 * **Dynamic Streaming:** Hỗ trợ truyền phát hai chiều qua `Transfer-Encoding: chunked` và `AsyncGenerator`.
 * **Static File Server:** Phục vụ tệp tĩnh an toàn (chống *Path Traversal*), quản lý chặt vòng đời *File Descriptor* (không rò rỉ tài nguyên).
 * **HTTP Compression & Stream Bridge:** Nén phản hồi bằng `gzip` và kết nối hai chiều an toàn giữa `BodyReader` tự viết với **Node.js Stream API**.
@@ -37,7 +37,7 @@ AI Agent **bắt buộc phải tuân thủ tuyệt đối** các quy tắc sau t
 my-http-server/
 ├── AGENTS.md                   # File này: luật ràng buộc & quy trình điều phối AI Agent
 ├── SPEC.md                     # Kiến trúc lõi, hợp đồng kiểu dữ liệu & quy tắc giao thức
-├── MILESTONES.md               # Danh sách 8 mốc bàn giao & tiêu chí nghiệm thu
+├── MILESTONES.md               # Các mốc bàn giao, gồm Mốc 6.1 trước reverse proxy
 ├── package.json
 ├── tsconfig.json
 ├── src/
@@ -73,6 +73,8 @@ my-http-server/
 ## 4. Quy trình Làm việc Bắt buộc của Codex (Execution Protocol)
 
 Mỗi lần chỉ triển khai **đúng 1 Mốc** trong `MILESTONES.md`. Không nhảy cóc, không gộp nhiều mốc cùng lúc.
+
+Mốc 6.1 dùng bộ đo độc lập dưới `tests/bench/`. Riêng harness và test vòng đời tiến trình được dùng `node:perf_hooks` để đo, `node:child_process` để khởi chạy và thu hồi tiến trình kiểm thử. Benchmark chạy theo yêu cầu với lệnh riêng. Phiên bản Node, thông số máy và số đo thực tế phải đi kèm báo cáo.
 
 1. **Bước 1 — Đọc & Lập kế hoạch (Plan First):** Đọc `AGENTS.md`, `SPEC.md`, `MILESTONES.md` và mã nguồn hiện có. Liệt kê ngắn gọn các file sẽ tạo/sửa, chữ ký hàm chính, và các biên lỗi (*edge cases*) sẽ xử lý. **Dừng lại chờ người dùng duyệt trước khi viết code.**
 2. **Bước 2 — Triển khai (Implement):** Viết mã nguồn tuân thủ đúng hợp đồng kiểu dữ liệu trong `SPEC.md` và các ràng buộc trong phần 2. Không sửa phá vỡ giao diện của các mốc trước.
