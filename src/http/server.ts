@@ -2,6 +2,7 @@ import { createServer } from "node:net";
 import { bufPush, type DynBuf } from "../core/buffer.ts";
 import { HTTPError } from "../core/errors.ts";
 import { soInit, soRead, type TCPConn } from "../core/tcp.ts";
+import { httpRespCompress } from "../features/compression.ts";
 import { route } from "../router.ts";
 import { readerFromMemory, readerFromReq } from "./body.ts";
 import { fieldGetAll } from "./headers.ts";
@@ -40,8 +41,9 @@ export async function serveClient(conn: TCPConn, handler = route): Promise<void>
       const req = await readRequest(conn, buf);
       if (!req) return;
       const body = readerFromReq(conn, buf, req);
-      const res = await handler(req, body, controller.signal);
+      let res = await handler(req, body, controller.signal);
       try {
+        res = httpRespCompress(req, res, controller.signal);
         const closing = wantsClose(res.headers);
         const close = closing || req.version === "1.0" || wantsClose(req.headers);
         if (close && !closing) res.headers.push(Buffer.from("Connection: close"));
