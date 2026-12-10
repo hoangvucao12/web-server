@@ -58,7 +58,7 @@ export function readerFromGenerator(gen: AsyncGenerator<Buffer>): BodyReader {
   };
 }
 
-export function readerFromChunked(conn: TCPConn, buf: DynBuf): BodyReader {
+export function readerFromChunked(conn: TCPConn, buf: DynBuf, maxBytes = Number.MAX_SAFE_INTEGER): BodyReader {
   async function line(limit: number, status = 400): Promise<Buffer> {
     let scan = 0;
     for (;;) {
@@ -78,12 +78,15 @@ export function readerFromChunked(conn: TCPConn, buf: DynBuf): BodyReader {
   }
 
   async function* chunks() {
+    let budget = maxBytes;
     for (;;) {
       const text = (await line(kMaxHeaderLen)).toString("latin1");
       const hex = /^([0-9a-fA-F]+)(?:[ \t]*;[\t\x20-\x7e\x80-\xff]*)?$/.exec(text)?.[1];
       const size = hex ? Number.parseInt(hex, 16) : NaN;
       if (!Number.isSafeInteger(size)) throw new HTTPError(400, "Invalid chunk size");
       if (!size) break;
+      if (size > budget) throw new HTTPError(413, "Request body too large");
+      budget -= size;
       const payload = readerFromConnLength(conn, buf, size);
       for (;;) {
         const data = await payload.read();
@@ -107,7 +110,7 @@ export function readerFromChunked(conn: TCPConn, buf: DynBuf): BodyReader {
   return { length: -1, read: readerFromGenerator(chunks()).read };
 }
 
-export function readerFromReq(conn: TCPConn, buf: DynBuf, req: HTTPReq): BodyReader {
+export function readerFromReq(conn: TCPConn, buf: DynBuf, req: HTTPReq, maxBytes = Number.MAX_SAFE_INTEGER): BodyReader {
   const lengths = fieldGetAll(req.headers, "content-length");
   const encodings = fieldGetAll(req.headers, "transfer-encoding");
   const noBody = req.method === "GET" || req.method === "HEAD";
@@ -123,7 +126,7 @@ export function readerFromReq(conn: TCPConn, buf: DynBuf, req: HTTPReq): BodyRea
     if (codings.pop() !== "chunked" || codings.some(c => !token.test(c) || c === "chunked")) {
       throw new HTTPError(400, "Invalid Transfer-Encoding");
     }
-    return readerFromChunked(conn, buf);
+    return readerFromChunked(conn, buf, maxBytes);
   }
 
   let length: number | undefined;
@@ -136,5 +139,6 @@ export function readerFromReq(conn: TCPConn, buf: DynBuf, req: HTTPReq): BodyRea
     }
     length = n;
   }
+  if (length !== undefined && length > maxBytes) throw new HTTPError(413, "Request body too large");
   return length ? readerFromConnLength(conn, buf, length) : readerFromMemory(empty);
 }

@@ -194,7 +194,7 @@ test("bounds the write queue while the client is paused and resumes without loss
   assert.equal(client.socket.isPaused(), true);
   await waitForStall(peer.socket, () => sent);
   assert(sent < count);
-  assert(peer.socket.writableLength <= size);
+  assert(peer.socket.writableLength <= 64 * 1024);
   const rssGrowth = process.memoryUsage.rss() - rss;
   t.diagnostic(`Paused after ${sent * size} bytes, queued ${peer.socket.writableLength} bytes, RSS delta ${rssGrowth} bytes`);
   assert(rssGrowth < 32 * 1024 * 1024);
@@ -213,6 +213,23 @@ test("bounds the write queue while the client is paused and resumes without loss
   await transferred;
   assert.equal(received, count * size);
   assert.equal(peer.socket.listenerCount("error"), baseline);
+  assert.equal(peer.socket.listenerCount("drain"), 0);
+});
+
+test("callback and drain each renew a stalled write budget before the next slice", { timeout }, async t => {
+  const { peer } = await pair(t);
+  peer.writeStallTimeoutMs = 400;
+  const sizes: number[] = [];
+  t.mock.method(peer.socket, "write", (part: Buffer, done: () => void) => {
+    sizes.push(part.length);
+    const drain = () => peer.socket.emit("drain");
+    const callbackFirst = sizes.length === 1;
+    setTimeout(callbackFirst ? done : drain, 240);
+    setTimeout(callbackFirst ? drain : done, 480);
+    return false;
+  });
+  await soWrite(peer, Buffer.alloc(65537));
+  assert.deepEqual(sizes, [65536, 1]);
   assert.equal(peer.socket.listenerCount("drain"), 0);
 });
 

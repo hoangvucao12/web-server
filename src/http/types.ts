@@ -18,3 +18,24 @@ export type HTTPRes = {
   headers: Buffer[];
   body: BodyReader;
 };
+
+export type ServerConfig = {
+  firstByteTimeoutMs: number;
+  headerTimeoutMs: number;
+  bodyIdleTimeoutMs: number;
+  keepAliveTimeoutMs: number;
+  writeStallTimeoutMs: number;
+  shutdownGraceMs: number;
+  maxConnections: number;
+  maxBodyBytes: number;
+  maxRequestsPerConnection: number;
+};
+
+export type ServerStats = {
+  connections: number;
+  activeRequests: number;
+  completedRequests: number;
+  errors: number;
+  overloadRejected: number;
+  timeouts: Record<import("../core/tcp.ts").TimeoutPhase, number>;
+};

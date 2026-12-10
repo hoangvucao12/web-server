@@ -22,12 +22,12 @@ export function encodeHTTPResp(res: HTTPRes, version = "1.1"): Buffer {
 
 const crlf = Buffer.from("\r\n");
 
-export async function writeHTTPResp(conn: TCPConn, res: HTTPRes, method: string, version = "1.1"): Promise<void> {
-  const header = encodeHTTPResp(res, version);
+export async function writeHTTPResp(conn: TCPConn, res: HTTPRes, method: string, version = "1.1",
+  commitHeader = () => encodeHTTPResp(res, version)): Promise<void> {
   if (res.body.length < 0 && method !== "HEAD") {
     // Validate the first chunk before committing the response status.
     let chunk = await res.body.read();
-    await soWrite(conn, header);
+    await soWrite(conn, commitHeader());
     const chunked = version === "1.1";
     while (chunk.length) {
       if (chunked) await soWrite(conn, Buffer.from(chunk.length.toString(16) + "\r\n"));
@@ -38,7 +38,7 @@ export async function writeHTTPResp(conn: TCPConn, res: HTTPRes, method: string,
     if (chunked) await soWrite(conn, Buffer.from("0\r\n\r\n"));
     return;
   }
-  await soWrite(conn, header);
+  await soWrite(conn, commitHeader());
   if (method === "HEAD") return;
   let remaining = res.body.length;
   while (remaining > 0) {

@@ -1,6 +1,6 @@
 # Mốc 6.1 — Vòng đời kết nối và baseline HTTP/1.1
 
-**Trạng thái:** kế hoạch chờ duyệt triển khai. Baseline `main@bc823ee`, working tree sạch trước khi soạn. Áp dụng cho origin một tiến trình. [Hợp đồng mục 3.6](../SPEC.md) · [Tiêu chí bàn giao](../MILESTONES.md) · [Quy tắc dự án](../AGENTS.md).
+**Phê duyệt:** Chủ dự án duyệt trực tiếp ngày 10/12/2026 và yêu cầu dùng Ponytail để triển khai. Baseline khảo sát `main@bc823ee`, baseline triển khai `main@55f5670`, cây làm việc sạch. Áp dụng cho origin một tiến trình. [Hợp đồng mục 3.6](../SPEC.md) · [Tiêu chí bàn giao](../MILESTONES.md) · [Quy tắc dự án](../AGENTS.md).
 
 ## Khảo sát tại baseline
 
@@ -60,7 +60,7 @@ Giá trị cấu hình và hành vi trên wire có một nguồn chuẩn tại *
 ### T6. Benchmark một tiến trình và báo cáo
 
 - **File đề xuất.** `tests/bench/server.ts` khởi chạy server qua createHTTPServer với config in ra lúc khởi động, lấy stats và `monitorEventLoopDelay` trong chính tiến trình server. `tests/bench/client.ts` dùng node:net cho idle, node:http cho hai tải HTTP. Đặt tên file không khớp auto-discovery test và kiểm tra node --test không khởi chạy tải (nếu cần đặt runner ngoài đường discovery, chỉ giữ client HTTP ở tests theo AGENTS). Báo cáo sau đo tại `plans/moc-06-1-benchmark.md`, lưu kèm hoặc liên kết JSONL từng lần đo. Không cần dependency runtime mới.
-- **Cách chạy lại sau khi hiện thực.** Node v24.15.0, npm ci. Mở hai terminal tại repo, chạy `node --import tsx tests/bench/server.ts --profile baseline`, rồi `node --import tsx tests/bench/client.ts --mode idle --host 127.0.0.1 --port 1234`. Thay mode bằng `keepalive` hoặc `fresh`. Hai entry point và CLI này là deliverable của T6. Mặc định loopback, hỗ trợ địa chỉ lab riêng khi tách máy. Khởi động lại server trước từng lần lặp, chờ ready, đồng bộ cửa sổ đo bằng mốc bắt đầu/kết thúc, thu hồi mọi socket/timer sau lượt. Smoke test mỗi mode với tải nhỏ, kiểm tra tổng response và cấu trúc output trước khi chạy các mức bên dưới.
+- **Cách chạy lại.** Dùng Node v24.15.0 và `npm ci`. Tại gốc repo chạy `node --import tsx tests/bench/client.ts --mode idle`; thay `idle` bằng `keepalive` hoặc `fresh`. Thêm `--smoke` để kiểm tra nhanh. Client tự khởi chạy origin riêng trên loopback và cổng động cho từng lượt, chờ IPC ready, đánh dấu cửa sổ đo, rồi đợi shutdown và thu hồi tiến trình. Harness hiện thực đo trên cùng máy. Ghi JSONL từ stdout; kết quả và cách diễn giải tại [báo cáo benchmark](moc-06-1-benchmark.md).
 - **Môi trường.** Ghi commit, lockfile, lệnh/flags, phiên bản Node/tsx, OS/build/kernel, CPU/core, RAM, NIC/loopback, giới hạn container nếu có, cả hai máy và vị trí client. Profile benchmark đề xuất maxConnections=12.000, keepAliveTimeoutMs=120.000, maxRequestsPerConnection=1.000.000 để giữ socket trong cửa sổ đo, các tham số còn lại dùng SPEC. In cấu hình thực tế. Trên Linux ghi soft/hard nofile của cả hai tiến trình, dải cổng tạm, backlog và TIME_WAIT. Trên Windows ghi dải cổng động và trạng thái TCP qua netsh/Get-NetTCPConnection. Nếu chạy cùng máy, CPU, RAM và network stack được chia sẻ, gắn nhãn kết quả local. Ghi mọi thay đổi OS có hiệu lực trong lần đo.
 - **Tải cố định.** Bài HTTP dùng GET /, body kỳ vọng chính xác `hello world.\n` (13 byte), gửi Accept-Encoding: identity. Một request outstanding trên mỗi socket. Dùng mô hình closed-loop với concurrency cố định, công bố cả số request thử gửi và hoàn tất. Với keepalive dùng agent tái sử dụng, kiểm tra số TCP connect thực. Với fresh tạo TCP mới và Connection: close cho từng request, đếm connect errors, TIME_WAIT và cổng tạm client. Nếu đo gzip, chạy hai lượt riêng trên cùng file text cố định, ghi kích thước/hash, so identity với gzip, không trộn vào baseline GET /.
 - **Idle.** Bậc 100, 1.000, 5.000, 10.000 socket. Mở tối đa 200 kết nối/s, gửi một GET mồi trên mỗi socket để thật sự vào keep-alive idle. Khi đủ mức hoặc hết ngân sách ramp (mức/200 + 30 giây), chờ ổn định 10 giây rồi giữ 30 giây. Kết nối mở sớm nhất ở mức 10k phải sống qua ramp và cửa sổ giữ. Ghi requested/established/primed/live cuối, số đóng/reject, CPU/RSS/loop, FD/handles. RPS và request latency không áp dụng cho khoảng giữ idle.
@@ -79,3 +79,20 @@ Giá trị cấu hình và hành vi trên wire có một nguồn chuẩn tại *
 - T1–T5 đạt các test mô tả trên cùng toàn bộ hồi quy Mốc 1–6. Ghi cwd/lệnh/exit, runtime và các gauge sau teardown. Suite trên Linux chứng minh signal thật. Typecheck, quét src theo AGENTS và git diff --check đạt.
 - T6 có báo cáo một tiến trình tái lập được, mức tải bền vững quan sát được hoặc giới hạn phép đo, file dữ liệu và thông số máy. 10.000 là mục tiêu khảo sát phụ thuộc tài nguyên. Chỉ ghi đạt mức 10k idle khi quan sát đủ số socket thực sống hết cửa sổ giữ.
 - Chủ dự án duyệt kế hoạch trước khi viết code. Việc triển khai không cần migration. Hoàn tác bằng đảo thay đổi riêng của 6.1. Mốc 7 dùng lại lifecycle origin; Mốc 8 bổ sung dừng health check và đóng pool theo deadline chung.
+
+## Bàn giao triển khai
+
+| Task | Hành vi đã kiểm chứng | Bằng chứng |
+|---|---|---|
+| T1 | Admission, thu hồi slot, tối đa 16 lần ghi 503 đồng thời, hết hạn sau 250 ms | [Test lifecycle](../tests/lifecycle.test.ts) |
+| T2 | Deadline từng giai đoạn, header có sẵn trong buffer, đọc body theo nhu cầu, callback/drain gia hạn tiến triển ghi, lát ghi tối đa 64 KiB | [Lifecycle](../tests/lifecycle.test.ts), [TCP](../tests/tcp.test.ts) |
+| T3 | Hạn mức Content-Length và tổng chunk, xử lý 413 trước/sau commit, response cuối đóng kết nối, hồi quy echo 100 MiB | [HTTP](../tests/http.test.ts), [lifecycle](../tests/lifecycle.test.ts) |
+| T4 | Shutdown dùng chung deadline và promise, hoàn tất request active, bỏ pipeline kế tiếp, thu hồi generator, gzip và file; SIGTERM thật trên Linux | [Lifecycle](../tests/lifecycle.test.ts), [static](../tests/static.test.ts), [tiến trình](../tests/process.test.ts) |
+| T5 | Snapshot sau thành công, lỗi, timeout, từ chối và teardown; tiến trình fatal trả mã lỗi và stderr chứa nguyên nhân | [Lifecycle](../tests/lifecycle.test.ts), [tiến trình](../tests/process.test.ts) |
+| T6 | Ba workload dùng origin mới mỗi lượt, GET identity, đo cả tài nguyên bộ tạo tải | [Báo cáo và cách chạy](moc-06-1-benchmark.md), [JSONL](moc-06-1-benchmark.jsonl) |
+
+Trên Linux x64 (WSL2 kernel 6.18.33.2), sao chép source, tests, public và lockfile vào hai thư mục tạm sạch. Chạy từ gốc mỗi bản sao. Node v20.19.5 và v24.15.0 đều đạt `npm ci`, `node node_modules/typescript/bin/tsc --noEmit` và `npm test` với exit 0, 81/81 test, 0 skip. Node v24.15.0 chạy thêm `node --test` đạt 81/81, exit 0. Các bài đo tải có lệnh riêng và đứng ngoài test discovery.
+
+Tại `D:\web-server` trên Windows, Node v24.15.0, các lệnh `npm ci`, `npx tsc --noEmit`, `npm test`, `node --test` và `git diff --check` đều exit 0. Hai lượt chạy suite cuối đều đạt 80 pass, 0 fail, 1 skip cho SIGTERM POSIX đã kiểm chứng trên Linux. Quét toàn bộ `src/` không có import HTTP bị cấm, lời gọi Sync hay Buffer.concat. Cả ba mode smoke exit 0.
+
+**Cổng Mốc 7 đạt theo tiêu chí của kế hoạch.** Có 27 cửa sổ benchmark hoàn chỉnh, sau mỗi cửa sổ cả hai gauge về 0 khi shutdown. Bài fresh hoàn tất ba lượt ở concurrency 1; client Windows thoát trước cửa sổ mức 16. Giới hạn tải fresh của origin còn chưa xác định. Handler tự viết cần đáp ứng AbortSignal để thao tác do handler khởi tạo kết thúc khi hết grace.

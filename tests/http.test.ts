@@ -68,8 +68,8 @@ const timeout = 10_000;
 const host = "127.0.0.1";
 const hello = "hello world.\n";
 
-async function listen(t: TestContext, handler?: Parameters<typeof createHTTPServer>[0]) {
-  const server = createHTTPServer(handler);
+async function listen(t: TestContext, ...args: Parameters<typeof createHTTPServer>) {
+  const server = createHTTPServer(...args);
   const sockets = new Set<Socket>();
   server.on("connection", socket => sockets.add(socket));
   t.after(async () => {
@@ -119,6 +119,32 @@ test("binary echo, matching duplicate lengths, HEAD and HTTP/1.0 close", { timeo
     body + "HEAD / HTTP/1.1\r\nHost: local\r\nContent-Length: 0\r\n\r\n" +
     "GET / HTTP/1.0\r\n\r\n" + get + "\r\n", "latin1"));
   assert.equal(await receive(conn), ok(8000) + body + ok(13) + ok(13, true) + hello);
+});
+
+test("body limits apply to payload bytes before dispatch, during echo and during drain", { timeout }, async t => {
+  let dispatched = 0;
+  const connect = await listen(t, (...args) => { dispatched++; return route(...args); }, { maxBodyBytes: 3 });
+  const next = get + "Connection: close\r\n\r\n";
+  async function exchange(input: string) {
+    const conn = connect();
+    conn.socket.write(input);
+    return receive(conn);
+  }
+  assert.equal(await exchange(post + "Content-Length: 3\r\n\r\nabc" + next), ok(3) + "abc" + ok(13, true) + hello);
+  assert.equal(dispatched, 2);
+  assert.match(await exchange(post + "Content-Length: 4\r\n\r\n"), /^HTTP\/1.1 413 /);
+  assert.match(await exchange(post + "Content-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n"), /^HTTP\/1.1 400 /);
+  assert.equal(dispatched, 2);
+
+  const encoding = "Transfer-Encoding: chunked\r\n\r\n";
+  const exact = "1;ext=yes\r\na\r\n2\r\nbc\r\n0\r\nX-Sum: 3\r\n\r\n";
+  assert.equal(await exchange(post + encoding + exact + next),
+    chunked + "\r\n1\r\na\r\n2\r\nbc\r\n0\r\n\r\n" + ok(13, true) + hello);
+  assert.match(await exchange(post + encoding + "4\r\n"), /^HTTP\/1.1 413 /);
+  const over = "1\r\na\r\n1\r\nb\r\n1\r\nc\r\n1\r\nd\r\n0\r\n\r\n" + next;
+  assert.equal(await exchange(post + encoding + over), chunked + "\r\n1\r\na\r\n1\r\nb\r\n1\r\nc\r\n");
+  assert.equal(await exchange(post.replace("/echo", "/") + encoding + over), ok(13) + hello);
+  assert.equal(dispatched, 7);
 });
 
 test("rejects invalid framing and headers before routing and closes", { timeout }, async t => {

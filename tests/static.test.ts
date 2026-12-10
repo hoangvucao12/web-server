@@ -148,6 +148,44 @@ function trackOpens(t: TestContext, onOpen?: (fp: FileHandle) => void) {
   return counts;
 }
 
+test("shutdown waits for the active static response to release its FileHandle", { timeout: 5000 }, async t => {
+  const root = await fixture(t);
+  await fs.writeFile(path.join(root, "busy.bin"), Buffer.alloc(65537));
+  const counts = trackOpens(t);
+  let reading!: () => void;
+  const started = new Promise<void>(resolve => { reading = resolve; });
+  const server = createHTTPServer(async (req, _body, signal) => {
+    assert(signal);
+    const res = await serveStatic(req, root);
+    const read = res.body.read;
+    res.body.read = async () => {
+      const chunk = await read();
+      const aborted = new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+      reading();
+      await aborted;
+      return chunk;
+    };
+    return res;
+  }, { shutdownGraceMs: 60 });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  assert(addr && typeof addr !== "string");
+  const socket = createConnection({ port: addr.port, host: "127.0.0.1" });
+  socket.on("error", () => {});
+  try {
+    socket.end("GET /static/busy.bin HTTP/1.1\r\nHost: local\r\n\r\n");
+    socket.resume();
+    await started;
+    assert.deepEqual(counts, { opened: 1, closed: 0 });
+    await server.shutdown();
+    assert.deepEqual(counts, { opened: 1, closed: 1 });
+    assert.equal(server.stats().activeRequests, 0);
+  } finally {
+    socket.destroy();
+    await server.shutdown();
+  }
+});
+
 test("HEAD closes before returning and a failing fstat releases its handle", async t => {
   const root = await fixture(t);
   await fs.writeFile(path.join(root, "x"), "hello");

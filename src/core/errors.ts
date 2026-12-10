@@ -13,6 +13,7 @@ export const reasons: Readonly<Record<number, string>> = {
   400: "Bad Request",
   403: "Forbidden",
   404: "Not Found",
+  408: "Request Timeout",
   413: "Content Too Large",
   500: "Internal Server Error",
   501: "Not Implemented",

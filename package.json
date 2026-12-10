@@ -6,8 +6,8 @@
     "node": ">=20"
   },
   "scripts": {
-    "start": "node --import tsx src/main.ts",
-    "test": "node --import tsx --test tests/tcp.test.ts tests/buffer.test.ts tests/http.test.ts tests/static.test.ts tests/stream-bridge.test.ts tests/compression.test.ts"
+    "start": "node --unhandled-rejections=strict --import tsx src/main.ts",
+    "test": "node --import tsx --test tests/tcp.test.ts tests/buffer.test.ts tests/http.test.ts tests/static.test.ts tests/stream-bridge.test.ts tests/compression.test.ts tests/lifecycle.test.ts tests/process.test.ts"
   },
   "devDependencies": {
     "@types/node": "^20.19.0",
