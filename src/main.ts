@@ -1,6 +1,10 @@
 import { createHTTPServer } from "./http/server.ts";
+import { createRouter } from "./router.ts";
 
-const server = createHTTPServer();
+const [, , , host, port] = process.argv;
+const handler = host === undefined && port === undefined ? undefined :
+  createRouter({ pathPrefix: "/api", upstream: { id: "api", host: host ?? "", port: Number(port) } });
+const server = createHTTPServer(handler);
 
 async function stop() {
   try {

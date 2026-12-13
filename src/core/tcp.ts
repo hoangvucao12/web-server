@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import type { Socket } from "node:net";
+import { Socket } from "node:net";
+import { UpstreamError } from "./errors.ts";
 
 export type TimeoutPhase = "firstByte" | "header" | "body" | "keepAlive" | "write";
 
@@ -169,4 +170,64 @@ async function writeSlice(conn: TCPConn, data: Buffer): Promise<void> {
       fail(error);
     }
   });
+}
+
+export async function withTimeout<T>(run: () => Promise<T>, timeoutMs: number, cancel: () => void,
+  signal?: AbortSignal): Promise<T> {
+  signal?.throwIfAborted();
+  const deadline = performance.now() + timeoutMs;
+  let stop!: (reason: unknown) => void;
+  const stopped = new Promise<never>((_, reject) => { stop = reject; });
+  const abort = () => stop(signal?.reason);
+  const expired = () => new UpstreamError("TIMEOUT", "Upstream deadline exceeded");
+  const timer = setTimeout(() => stop(expired()), timeoutMs);
+  signal?.addEventListener("abort", abort);
+  try {
+    const result = await Promise.race([run(), stopped]);
+    signal?.throwIfAborted();
+    if (performance.now() >= deadline) throw expired();
+    return result;
+  } catch (error) {
+    cancel();
+    signal?.throwIfAborted();
+    if (performance.now() >= deadline) throw expired();
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", abort);
+  }
+}
+
+export async function soConnect(host: string, port: number, timeoutMs: number, signal?: AbortSignal): Promise<TCPConn> {
+  signal?.throwIfAborted();
+  const socket = new Socket();
+  const conn = soInit(socket);
+  const closed = new Promise<void>(resolve => socket.once("close", resolve));
+  try {
+    await withTimeout(() => new Promise<void>((resolve, reject) => {
+      function cleanup() {
+        socket.off("error", failed);
+        socket.off("close", failed);
+        socket.off("connect", connected);
+      }
+      function failed() {
+        cleanup();
+        reject(new UpstreamError("CONNECT_FAILED", "Upstream connection failed", true));
+      }
+      function connected() {
+        cleanup();
+        resolve();
+      }
+      socket.once("error", failed);
+      socket.once("close", failed);
+      socket.once("connect", connected);
+      socket.connect({ host, port, noDelay: true });
+    }), timeoutMs, () => socket.destroy(), signal);
+    return conn;
+  } catch (error) {
+    socket.destroy();
+    await closed;
+    if (signal?.aborted || error instanceof UpstreamError) throw error;
+    throw new UpstreamError("CONNECT_FAILED", "Upstream connection failed", true);
+  }
 }

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createConnection, createServer, type Socket } from "node:net";
 import { test, type TestContext } from "node:test";
 import { bufPush, cutMessage, type DynBuf } from "../src/core/buffer.ts";
-import { soInit, soRead, soWrite, type TCPConn } from "../src/core/tcp.ts";
+import { soConnect, soInit, soRead, soWrite, withTimeout, type TCPConn } from "../src/core/tcp.ts";
 
 const loopback = "127.0.0.1";
 const timeout = 10_000;
@@ -371,3 +371,48 @@ async function serveLines(conn: TCPConn): Promise<void> {
     conn.socket.destroy();
   }
 }
+
+test("outbound connection starts paused and cleans up connect, abort and refusal", { timeout }, async t => {
+  const server = createServer({ pauseOnConnect: true, noDelay: true }, socket => {
+    socket.on("error", () => {});
+    socket.end("first", () => socket.destroy());
+  });
+  t.after(() => { server.close(); });
+  await new Promise<void>(resolve => server.listen(0, loopback, resolve));
+  const address = server.address();
+  assert(address && typeof address === "object");
+  const connect = (signal?: AbortSignal) => soConnect(loopback, address.port, 1000, signal);
+  const conn = await connect();
+  try {
+    assert(conn.socket.isPaused());
+    assert.equal(conn.socket.listenerCount("connect"), 0);
+    assert.equal((await soRead(conn)).toString(), "first");
+  } finally { conn.socket.destroy(); }
+  const controller = new AbortController();
+  const pending = connect(controller.signal);
+  controller.abort();
+  await assert.rejects(pending, { name: "AbortError" });
+  await assert.rejects(connect(controller.signal), { name: "AbortError" });
+  await new Promise<void>(resolve => server.close(() => resolve()));
+  await assert.rejects(connect(), { kind: "CONNECT_FAILED", retryable: true });
+});
+
+test("timeout cancels once and observes late completion", { timeout }, async () => {
+  let cancelled = 0;
+  let reject!: (cause: Error) => void;
+  const task = new Promise<void>((_, fail) => { reject = fail; });
+  await assert.rejects(withTimeout(() => task, 25, () => {
+    cancelled++;
+    reject(new Error("closed"));
+  }), { kind: "TIMEOUT" });
+  assert.equal(await withTimeout(async () => 42, 100, () => cancelled++), 42);
+  assert.equal(cancelled, 1);
+});
+
+test("an expired deadline wins over a late I/O rejection before timers run", async () => {
+  await assert.rejects(withTimeout(async () => {
+    const until = performance.now() + 8;
+    while (performance.now() < until) {}
+    throw new Error("late failure");
+  }, 2, () => {}), { kind: "TIMEOUT" });
+});

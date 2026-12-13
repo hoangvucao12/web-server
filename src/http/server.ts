@@ -1,6 +1,6 @@
 import { createServer, type Socket } from "node:net";
 import { bufPush, type DynBuf } from "../core/buffer.ts";
-import { HTTPError } from "../core/errors.ts";
+import { HTTPError, UpstreamError } from "../core/errors.ts";
 import { ConnectionTimeout, soInit, soRead, type TCPConn } from "../core/tcp.ts";
 import { httpRespCompress } from "../features/compression.ts";
 import { route } from "../router.ts";
@@ -80,11 +80,15 @@ export async function serveClient(conn: TCPConn, handler = route, config = defau
       stats.activeRequests++;
       try {
         const body = readerFromReq(conn, buf, req, config.maxBodyBytes);
-        let res = await handler(req, body, controller.signal);
+        let res = await handler(req, body, controller.signal, {
+          remoteAddress: conn.socket.remoteAddress ?? "",
+          bodyIdleTimeoutMs: config.bodyIdleTimeoutMs,
+          writeStallTimeoutMs: config.writeStallTimeoutMs,
+        });
         let close = n === config.maxRequestsPerConnection || req.version === "1.0" || wantsClose(req.headers);
         try {
           controller.signal.throwIfAborted();
-          res = httpRespCompress(req, res, controller.signal);
+          if (res.source !== "upstream") res = httpRespCompress(req, res, controller.signal);
           if (res.body.close) {
             const reader = res.body;
             let closing: Promise<void> | undefined;
@@ -96,7 +100,7 @@ export async function serveClient(conn: TCPConn, handler = route, config = defau
               fieldDelete(res.headers, "connection");
               res.headers.push(Buffer.from("Connection: close"));
             }
-            const header = encodeHTTPResp(res, req.version);
+            const header = encodeHTTPResp(res, req.version, req.method);
             committed = true;
             return header;
           });
@@ -131,7 +135,8 @@ export async function serveClient(conn: TCPConn, handler = route, config = defau
     stats.errors++;
     if (!committed && !conn.err && conn.socket.writable && !conn.socket.destroyed) {
       await writeHTTPResp(conn, {
-        code: error instanceof ConnectionTimeout ? 408 : error instanceof HTTPError ? error.code : 500,
+        code: error instanceof UpstreamError ? (error.kind === "TIMEOUT" ? 504 : 502) :
+          error instanceof ConnectionTimeout ? 408 : error instanceof HTTPError ? error.code : 500,
         headers: [Buffer.from("Connection: close")], body: readerFromMemory(Buffer.alloc(0)),
       }, "");
     }

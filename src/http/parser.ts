@@ -1,9 +1,25 @@
 import { bufPop, bufView, type DynBuf } from "../core/buffer.ts";
-import { HTTPError } from "../core/errors.ts";
-import { fieldGetAll, token, validateHeader } from "./headers.ts";
-import type { HTTPReq } from "./types.ts";
+import { HTTPError, UpstreamError } from "../core/errors.ts";
+import { fieldGetAll, fieldValue, token, validateHeader } from "./headers.ts";
+import type { HTTPReq, HTTPResHead } from "./types.ts";
 
 export const kMaxHeaderLen = 8192;
+
+export function parseHTTPRes(data: Buffer): HTTPResHead {
+  if (data.length > kMaxHeaderLen || !data.subarray(-4).equals(Buffer.from("\r\n\r\n"))) {
+    throw new UpstreamError("BAD_RESPONSE", "Invalid response header block");
+  }
+  const [line, ...fields] = data.toString("latin1", 0, data.length - 4).split("\r\n");
+  const match = /^HTTP\/(1\.[01]) ([1-5]\d\d) (.*)$/.exec(line ?? "");
+  if (!match || !fieldValue.test(match[3]!)) throw new UpstreamError("BAD_RESPONSE", "Invalid status line");
+  const headers = fields.map(field => Buffer.from(field, "latin1"));
+  try {
+    for (const header of headers) validateHeader(header);
+  } catch {
+    throw new UpstreamError("BAD_RESPONSE", "Invalid upstream header");
+  }
+  return { version: match[1]!, code: Number(match[2]), reason: match[3]!, headers };
+}
 
 export function cutHeaderBlock(buf: DynBuf, scanFrom = 0): Buffer | null {
   const view = bufView(buf).subarray(0, kMaxHeaderLen);

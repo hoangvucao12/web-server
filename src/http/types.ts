@@ -12,11 +12,20 @@ export type HTTPReq = {
 };
 
 export type HTTPRes = {
+  source?: "origin" | "upstream";
   version?: string;
   code: number;
   reason?: string;
   headers: Buffer[];
   body: BodyReader;
+};
+
+export type HTTPResHead = Omit<HTTPRes, "body" | "source"> & { version: string };
+
+export type RequestContext = {
+  remoteAddress: string;
+  bodyIdleTimeoutMs: number;
+  writeStallTimeoutMs: number;
 };
 
 export type ServerConfig = {

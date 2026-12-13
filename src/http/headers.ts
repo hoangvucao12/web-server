@@ -39,3 +39,26 @@ export function fieldDelete(headers: Buffer[], name: string): void {
   }
   headers.length = keep;
 }
+
+const hopByHop = ["connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+  "te", "trailer", "transfer-encoding", "upgrade"];
+
+export function stripHopByHopHeaders(headers: Buffer[]): Buffer[] {
+  const remove = new Set(hopByHop);
+  for (const field of fieldGetAll(headers, "connection")) {
+    for (const name of field.toString("latin1").split(",")) remove.add(name.trim().toLowerCase());
+  }
+  return headers.filter(line => !remove.has(line.toString("latin1", 0, line.indexOf(":")).toLowerCase()));
+}
+
+export function forwardRequestHeaders(headers: Buffer[], remoteAddress: string, authority: string): Buffer[] {
+  const host = fieldGet(headers, "host");
+  const result = stripHopByHopHeaders(headers);
+  const chain = fieldGetAll(result, "x-forwarded-for").map(value => value.toString("latin1")).filter(Boolean);
+  for (const name of ["host", "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host"]) fieldDelete(result, name);
+  chain.push(remoteAddress);
+  result.push(Buffer.from("Host: " + authority), Buffer.from("X-Forwarded-For: " + chain.join(", "), "latin1"),
+    Buffer.from("X-Forwarded-Proto: http"));
+  if (host) result.push(Buffer.from("X-Forwarded-Host: " + host.toString("latin1"), "latin1"));
+  return result;
+}

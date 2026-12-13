@@ -1,9 +1,9 @@
 import { bufPop, bufPush, bufView, type DynBuf } from "../core/buffer.ts";
-import { HTTPError } from "../core/errors.ts";
+import { HTTPError, UpstreamError } from "../core/errors.ts";
 import { soRead, type TCPConn } from "../core/tcp.ts";
 import { fieldGetAll, token, validateHeader } from "./headers.ts";
 import { kMaxHeaderLen } from "./parser.ts";
-import type { BodyReader, HTTPReq } from "./types.ts";
+import type { BodyReader, HTTPReq, HTTPResHead } from "./types.ts";
 
 const empty = Buffer.alloc(0);
 
@@ -129,16 +129,52 @@ export function readerFromReq(conn: TCPConn, buf: DynBuf, req: HTTPReq, maxBytes
     return readerFromChunked(conn, buf, maxBytes);
   }
 
+  const length = contentLength(lengths);
+  if (noBody && length) throw new HTTPError(400, "Invalid Content-Length");
+  if (length > maxBytes) throw new HTTPError(413, "Request body too large");
+  return length ? readerFromConnLength(conn, buf, length) : readerFromMemory(empty);
+}
+
+function contentLength(lengths: Buffer[]): number {
   let length: number | undefined;
   for (const value of lengths) {
     const text = value.toString("latin1");
     const n = Number(text);
     if (!/^\d+$/.test(text) || !Number.isSafeInteger(n) ||
-        (length !== undefined && length !== n) || (noBody && n > 0)) {
+        (length !== undefined && length !== n)) {
       throw new HTTPError(400, "Invalid Content-Length");
     }
     length = n;
   }
-  if (length !== undefined && length > maxBytes) throw new HTTPError(413, "Request body too large");
-  return length ? readerFromConnLength(conn, buf, length) : readerFromMemory(empty);
+  return length ?? 0;
+}
+
+export function readerFromEOF(conn: TCPConn, buf: DynBuf): BodyReader {
+  return {
+    length: -1,
+    async read() {
+      if (!buf.length) return soRead(conn);
+      const data = Buffer.from(bufView(buf));
+      bufPop(buf, buf.length);
+      return data;
+    },
+  };
+}
+
+export function readerFromRes(conn: TCPConn, buf: DynBuf, reqMethod: string, res: HTTPResHead): BodyReader {
+  if (reqMethod === "HEAD" || res.code < 200 || res.code === 204 || res.code === 304) return readerFromMemory(empty);
+  const encodings = fieldGetAll(res.headers, "transfer-encoding");
+  if (encodings.length) {
+    if (encodings.length !== 1 || encodings[0]!.toString("latin1").toLowerCase() !== "chunked") {
+      throw new UpstreamError("BAD_RESPONSE", "Unsupported transfer coding");
+    }
+    return readerFromChunked(conn, buf);
+  }
+  const lengths = fieldGetAll(res.headers, "content-length");
+  if (!lengths.length) return readerFromEOF(conn, buf);
+  try {
+    return readerFromConnLength(conn, buf, contentLength(lengths));
+  } catch {
+    throw new UpstreamError("BAD_RESPONSE", "Invalid upstream Content-Length");
+  }
 }
